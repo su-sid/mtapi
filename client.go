@@ -63,6 +63,8 @@ type Config struct {
 	// before Dial or a reconnect gives up on it. Nil disables
 	// caching: every dial resolves live.
 	Directory *DirectoryCache
+	// DialGate limits concurrent connection attempts across clients, including reconnects.
+	DialGate func(context.Context) (release func(), err error)
 }
 
 func (cfg Config) withDefaults() Config {
@@ -113,7 +115,7 @@ type Client struct {
 	pending   map[uint16]chan *wire.Response
 
 	tradeMu     sync.Mutex // serializes trade operations
-	tradeEvents chan TradeEvent
+	tradeEvents chan receivedTradeEvent
 
 	stateMu     sync.RWMutex
 	account     Account
@@ -123,8 +125,8 @@ type Client struct {
 	quotes      map[string]Quote
 	posCache    map[int64]Position
 	orderCache  map[int64]Order
-	execLearned map[string]uint32 // symbol -> learned market trade action
-	subscribed  map[string]bool   // symbol names with a live subscription
+	execLearned map[string]uint32    // symbol -> learned market trade action
+	subscribed  map[string]bool      // symbol names with a live subscription
 	specTried   map[string]time.Time // last command-18 spec fetch attempt per symbol
 	specData    map[int64][]byte
 	onQuote     func(Quote)
@@ -168,7 +170,7 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 		kick:        make(chan struct{}, 1),
 		slots:       make(map[uint16]chan struct{}),
 		pending:     make(map[uint16]chan *wire.Response),
-		tradeEvents: make(chan TradeEvent, 64),
+		tradeEvents: make(chan receivedTradeEvent, 64),
 		symbols:     make(map[string]*Symbol),
 		symbolByID:  make(map[int64]string),
 		quotes:      make(map[string]Quote),
@@ -211,6 +213,15 @@ func Dial(ctx context.Context, cfg Config) (*Client, error) {
 // refused, the stale entry is evicted and resolution is retried
 // once — broker IP rotations heal at the next dial.
 func (c *Client) establish(ctx context.Context) (*session, error) {
+	if c.cfg.DialGate != nil {
+		release, err := c.cfg.DialGate(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if release != nil {
+			defer release()
+		}
+	}
 	var conn *ws.Conn
 	for pass := 0; ; pass++ {
 		addrs, cacheManaged, err := c.cfg.resolveAddrs(ctx)
@@ -228,12 +239,18 @@ func (c *Client) establish(ctx context.Context) (*session, error) {
 		// against other points.
 		var dialErr error
 		for _, addr := range addrs {
-			conn, dialErr = ws.Dial(ctx, addr, "/terminal", ws.Options{
+			attempt, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+			conn, dialErr = ws.Dial(attempt, addr, "/terminal", ws.Options{
 				TLSConfig: c.cfg.TLSConfig,
 				Origin:    "https://" + addr,
+				Timeout:   c.cfg.Timeout,
 			})
+			cancel()
 			if dialErr == nil {
 				break
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 		}
 		if conn != nil {
@@ -486,12 +503,7 @@ func decodeMessage(msg, key []byte) *wire.Response {
 // sendEncryptedOn builds, encrypts (session key) and sends one
 // command on a specific session.
 func (c *Client) sendEncryptedOn(sess *session, cmdID uint16, payload []byte) error {
-	var rb [2]byte
-	if _, err := rand.Read(rb[:]); err != nil {
-		return err
-	}
-	plain := wire.BuildCommand(rb[0], rb[1], cmdID, payload)
-	enc, err := cryptox.AESEncrypt(sess.key, plain)
+	frame, err := encodeCommand(sess, cmdID, payload)
 	if err != nil {
 		return err
 	}
@@ -502,10 +514,23 @@ func (c *Client) sendEncryptedOn(sess *session, cmdID uint16, payload []byte) er
 		return connError(errors.New("session is down"))
 	default:
 	}
-	if err := sess.conn.Send(wire.PackWire(enc)); err != nil {
+	if err := sess.conn.Send(frame); err != nil {
 		return connError(err)
 	}
 	return nil
+}
+
+func encodeCommand(sess *session, cmdID uint16, payload []byte) ([]byte, error) {
+	var rb [2]byte
+	if _, err := rand.Read(rb[:]); err != nil {
+		return nil, err
+	}
+	plain := wire.BuildCommand(rb[0], rb[1], cmdID, payload)
+	enc, err := cryptox.AESEncrypt(sess.key, plain)
+	if err != nil {
+		return nil, err
+	}
+	return wire.PackWire(enc), nil
 }
 
 // sendEncrypted sends one command on the live session, waiting for
@@ -633,9 +658,9 @@ func (c *Client) recvLoop(sess *session) {
 		}
 		switch resp.CmdID {
 		case wire.CmdQuotes:
-			c.handleQuote(resp.Body)
+			c.handleQuote(sess, resp.Body)
 		case wire.CmdTradeEvent:
-			c.handleTradeEvent(resp.Body)
+			c.handleTradeEvent(sess, resp.Body)
 		case wire.CmdSymbolSpec:
 			c.handleSpec(resp.Body)
 		default:

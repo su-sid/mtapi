@@ -28,6 +28,10 @@ var (
 	// ErrNoQuote reports a trade attempted before any quote arrived
 	// for the symbol (subscribe first).
 	ErrNoQuote = errors.New("mtapi: no quote for symbol (subscribe first)")
+	// ErrTradeNotSent confirms this attempt made no socket write.
+	ErrTradeNotSent = errors.New("mtapi: trade was not sent")
+	// ErrTradeOutcomeUnknown reports a possible write without a correlated result.
+	ErrTradeOutcomeUnknown = errors.New("mtapi: trade outcome unknown")
 )
 
 // TradeError is a failed trade operation carrying the MT5 retcode

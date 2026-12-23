@@ -100,6 +100,79 @@ func TestTradeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestExpiredTradeWritesNoBrokerFrame(t *testing.T) {
+	client, fake, ctx := dialFakeConfigured(t, nil, mtapi.ExecutionInstant)
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatal(err)
+	}
+	expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+	for attempt := 0; attempt < 32; attempt++ {
+		if _, err := client.Buy(expired, "EURUSD", 0.01, mtapi.TradeOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Buy returned %v, want deadline exceeded", err)
+		}
+	}
+	if _, err := client.Positions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.tradeActions) != 0 {
+		t.Fatalf("broker received %d trade frames after deadline", len(fake.tradeActions))
+	}
+}
+
+func TestExplicitRejectionRetryCannotCrossTradeDeadline(t *testing.T) {
+	client, fake, ctx := dialFakeConfigured(t, func(f *fakeMT5) { f.marketOnly = true }, mtapi.ExecutionAuto)
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	releases := 0
+	tradeCtx := mtapi.WithTradeSendPolicy(ctx, mtapi.TradeSendPolicy{
+		Deadline: time.Now().Add(400 * time.Millisecond),
+		BeforeWrite: func(ctx context.Context) (func(), error) {
+			calls++
+			if calls == 2 {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return func() { releases++ }, nil
+		},
+	})
+	_, err := client.Buy(tradeCtx, "EURUSD", 0.01, mtapi.TradeOptions{})
+	if !errors.Is(err, mtapi.ErrTradeNotSent) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Buy returned %v, want an unsent retry at deadline", err)
+	}
+	if calls != 2 || releases != 1 {
+		t.Fatalf("dispatch gate entered %d times and released %d times", calls, releases)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.tradeActions) != 1 {
+		t.Fatalf("broker received %d trade frames, want one rejected attempt", len(fake.tradeActions))
+	}
+}
+
+func TestStrictMarketAttemptWaitsForAUsableQuoteUntilDeadline(t *testing.T) {
+	client, fake, ctx := dialFakeConfigured(t, nil, mtapi.ExecutionInstant)
+	if _, err := client.SubscribeQuote(ctx, "EURUSD"); err != nil {
+		t.Fatal(err)
+	}
+	tradeCtx := mtapi.WithTradeSendPolicy(ctx, mtapi.TradeSendPolicy{
+		Deadline: time.Now().Add(80 * time.Millisecond), MaxQuoteAge: time.Nanosecond,
+	})
+	_, err := client.Buy(tradeCtx, "EURUSD", 0.01, mtapi.TradeOptions{})
+	if !errors.Is(err, mtapi.ErrTradeNotSent) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("unexpected result for a stale quote: %v", err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.tradeActions) != 0 {
+		t.Fatalf("broker saw %d commands with an unusable quote", len(fake.tradeActions))
+	}
+}
+
 // INSTANT is the ExecutionAuto default: on an instant-execution
 // server the first attempt already succeeds, and the close reuses
 // the learned mode. Wire values: INSTANT=2, MARKET=3.

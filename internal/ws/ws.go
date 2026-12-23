@@ -191,6 +191,44 @@ func (c *Conn) Send(data []byte) error {
 	return c.writeFrame(0x2, data)
 }
 
+// SendBefore checks the deadline under the frame lock. An error after
+// attempted becomes true leaves the peer's state uncertain.
+func (c *Conn) SendBefore(ctx context.Context, data []byte, beforeWrite func(context.Context) (func(), error)) (attempted bool, err error) {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	if c.isClosed() {
+		return false, ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if beforeWrite != nil {
+		release, err := beforeWrite(ctx)
+		if err != nil {
+			return false, err
+		}
+		if release != nil {
+			defer release()
+		}
+	}
+	deadline, _ := ctx.Deadline()
+	if err := c.conn.SetWriteDeadline(deadline); err != nil {
+		return false, err
+	}
+	defer c.conn.SetWriteDeadline(time.Time{})
+	attempted, err = c.writeFrameChecked(0x2, data, func() error {
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			return context.DeadlineExceeded
+		}
+		return ctx.Err()
+	})
+	if attempted && err != nil {
+		c.markClosed()
+		_ = c.conn.Close()
+	}
+	return attempted, err
+}
+
 // Recv returns the next complete message, reassembling fragmented
 // messages and answering pings along the way. The context deadline
 // bounds the wait; on expiry the returned error wraps ctx.Err().
@@ -257,6 +295,11 @@ func (c *Conn) markClosed() {
 
 // writeFrame writes one FIN-set frame with a client mask.
 func (c *Conn) writeFrame(opcode byte, payload []byte) error {
+	_, err := c.writeFrameChecked(opcode, payload, nil)
+	return err
+}
+
+func (c *Conn) writeFrameChecked(opcode byte, payload []byte, check func() error) (bool, error) {
 	var hdr [14]byte
 	hdr[0] = 0x80 | opcode
 	n := len(payload)
@@ -275,22 +318,27 @@ func (c *Conn) writeFrame(opcode byte, payload []byte) error {
 	}
 	var mask [4]byte
 	if _, err := rand.Read(mask[:]); err != nil {
-		return err
+		return false, err
 	}
 	copy(hdr[hdrLen:hdrLen+4], mask[:])
 	hdrLen += 4
+	if check != nil {
+		if err := check(); err != nil {
+			return false, err
+		}
+	}
 	if _, err := c.conn.Write(hdr[:hdrLen]); err != nil {
-		return err
+		return true, err
 	}
 	if n == 0 {
-		return nil
+		return true, nil
 	}
 	masked := make([]byte, n)
 	for i, b := range payload {
 		masked[i] = b ^ mask[i&3]
 	}
 	_, err := c.conn.Write(masked)
-	return err
+	return true, err
 }
 
 // readFrame reads one frame, returning its FIN flag, opcode and

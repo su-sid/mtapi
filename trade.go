@@ -29,6 +29,8 @@ type TradeOptions struct {
 	SL      float64 // stop-loss price, 0 = none
 	TP      float64 // take-profit price, 0 = none
 	Comment string
+	// StopDistance derives a stop and a 2R target from each market attempt's price.
+	StopDistance float64
 	// Deviation is the maximum price deviation in points. Zero means
 	// the default of 30.
 	Deviation uint32
@@ -149,6 +151,16 @@ func (c *Client) placeOrder(ctx context.Context, action uint32, dirType int, opT
 		filling = uint32(wire.FillReturn)
 	}
 	build := func(tradeAction uint32, price float64) wire.OpParams {
+		sl, tp := opts.SL, opts.TP
+		if action == wire.TradeMarket && opts.StopDistance > 0 {
+			distance := opts.StopDistance
+			if dirType == TypeSell {
+				distance = -distance
+			}
+			scale := math.Pow10(sym.Digits)
+			sl = math.Round((price-distance)*scale) / scale
+			tp = math.Round((price+2*distance)*scale) / scale
+		}
 		return wire.OpParams{
 			ActionID:       randU32(),
 			TradeAction:    tradeAction,
@@ -161,8 +173,8 @@ func (c *Client) placeOrder(ctx context.Context, action uint32, dirType int, opT
 			TypeFlags:      2,
 			Price:          price,
 			PriceTrigger:   trigger,
-			SL:             opts.SL,
-			TP:             opts.TP,
+			SL:             sl,
+			TP:             tp,
 			PriceDeviation: opts.deviation(),
 			Comment:        opts.Comment,
 		}
@@ -176,15 +188,15 @@ func (c *Client) placeOrder(ctx context.Context, action uint32, dirType int, opT
 		}
 		result, err = c.doTrade(ctx, build(action, price))
 	} else {
-		priceFor := func() (float64, bool) {
+		priceFor := func() (float64, Quote, bool) {
 			qq, ok := c.Quote(symbol)
 			if !ok {
-				return 0, false
+				return 0, Quote{}, false
 			}
-			return dirPrice(qq, dirType), true
+			return dirPrice(qq, dirType), qq, true
 		}
 		result, err = c.runMarketTrade(ctx, symbol, build, priceFor)
-		if p, ok := priceFor(); ok {
+		if p, _, ok := priceFor(); ok {
 			price = p // for the position/order cache below
 		}
 	}
@@ -268,16 +280,16 @@ func (c *Client) closePosition(ctx context.Context, ticket int64, closeVolume fl
 			TradePosition:  uint64(ticket),
 		}
 	}
-	priceFor := func() (float64, bool) {
+	priceFor := func() (float64, Quote, bool) {
 		if q, ok := c.Quote(pos.Symbol); ok {
 			if pos.Type == TypeBuy {
-				return q.Bid, true
+				return q.Bid, q, true
 			}
-			return q.Ask, true
+			return q.Ask, q, true
 		}
 		// No live quote (symbol not subscribed): fall back to the
 		// position's own price, as the reference does.
-		return pos.Price, pos.Price != 0
+		return pos.Price, Quote{}, pos.Price != 0
 	}
 	res, err := c.runMarketTrade(ctx, pos.Symbol, build, priceFor)
 	if err == nil && (res.Retcode == RetcodeDone || res.Retcode == RetcodeDonePartial) {
@@ -493,7 +505,7 @@ func (c *Client) resolveOrder(ctx context.Context, ticket int64, ref *OrderRef) 
 
 // doTrade serializes and sends one Op and waits for its result.
 func (c *Client) doTrade(ctx context.Context, op wire.OpParams) (TradeResult, error) {
-	return c.sendTrade(ctx, wire.PackOp(op))
+	return c.sendTrade(ctx, wire.PackOp(op), nil)
 }
 
 // marketAction resolves the trade action for a market operation on
@@ -531,7 +543,7 @@ func (c *Client) learnExecAction(symbol string, action uint32) {
 // a fresh quote). build constructs the Op for a given trade action
 // and price; priceFor reports the current execution price and is
 // re-read before every attempt.
-func (c *Client) runMarketTrade(ctx context.Context, symbol string, build func(action uint32, price float64) wire.OpParams, priceFor func() (float64, bool)) (TradeResult, error) {
+func (c *Client) runMarketTrade(ctx context.Context, symbol string, build func(action uint32, price float64) wire.OpParams, priceFor func() (float64, Quote, bool)) (TradeResult, error) {
 	action, mayFallback := c.marketAction(symbol)
 	res, err := c.tradeWithRequoteRetry(ctx, symbol, action, build, priceFor)
 	if err != nil || !mayFallback || res.Retcode != RetcodeInvalid {
@@ -551,7 +563,7 @@ func (c *Client) runMarketTrade(ctx context.Context, symbol string, build func(a
 // tradeWithRequoteRetry submits one market operation with a fixed
 // trade action, resubmitting with a refreshed quote after requotes
 // (retcode 10004: nothing executed, the price simply moved).
-func (c *Client) tradeWithRequoteRetry(ctx context.Context, symbol string, action uint32, build func(action uint32, price float64) wire.OpParams, priceFor func() (float64, bool)) (TradeResult, error) {
+func (c *Client) tradeWithRequoteRetry(ctx context.Context, symbol string, action uint32, build func(action uint32, price float64) wire.OpParams, priceFor func() (float64, Quote, bool)) (TradeResult, error) {
 	var usedQuoteTime time.Time
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
@@ -575,29 +587,133 @@ func (c *Client) tradeWithRequoteRetry(ctx context.Context, symbol string, actio
 		if q, ok := c.Quote(symbol); ok {
 			usedQuoteTime = q.Time
 		}
-		price, ok := priceFor()
-		if !ok {
-			return TradeResult{}, fmt.Errorf("%w: %s", ErrNoQuote, symbol)
-		}
-		res, err := c.doTrade(ctx, build(action, price))
+		res, err := c.sendMarketAttempt(ctx, symbol, action, build, priceFor)
 		if err != nil || res.Retcode != RetcodeRequote || attempt >= maxRequoteRetries {
 			return res, err
 		}
 	}
 }
 
-// sendTrade waits on both result paths, mirroring the reference: the
-// detailed trade event (command 19) is authoritative; the bare
+func (c *Client) sendMarketAttempt(
+	ctx context.Context, symbol string, action uint32,
+	build func(uint32, float64) wire.OpParams, priceFor func() (float64, Quote, bool),
+) (TradeResult, error) {
+	policy, _ := ctx.Value(tradeSendPolicyKey{}).(TradeSendPolicy)
+	if policy.MaxQuoteAge <= 0 {
+		price, quote, ok := priceFor()
+		if !ok {
+			return TradeResult{}, fmt.Errorf("%w: %s", ErrNoQuote, symbol)
+		}
+		return c.sendTrade(ctx, wire.PackOp(build(action, price)), &quote)
+	}
+	deadline := policy.Deadline
+	if deadline.IsZero() {
+		deadline = time.Now().Add(c.cfg.Timeout)
+	}
+	readyCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	refresh := time.NewTicker(25 * time.Millisecond)
+	defer refresh.Stop()
+	for readyCtx.Err() == nil {
+		price, quote, ok := priceFor()
+		sess := c.currentSession()
+		if ok && sess != nil && quote.usable(sess, policy.MaxQuoteAge) {
+			result, err := c.sendTrade(ctx, wire.PackOp(build(action, price)), &quote)
+			if !errors.Is(err, ErrTradeNotSent) || !errors.Is(err, ErrNoQuote) {
+				return result, err
+			}
+		}
+		select {
+		case <-readyCtx.Done():
+		case <-refresh.C:
+		}
+	}
+	return TradeResult{}, fmt.Errorf("%w: %w", ErrTradeNotSent, readyCtx.Err())
+}
+
+// TradeSendPolicy configures an independent deadline for starting a
+// trade write. BeforeWrite may acquire an application dispatch gate and
+// returns a release function that runs as soon as the socket write ends.
+// With this policy the client accepts only correlated detailed results.
+type TradeSendPolicy struct {
+	Deadline    time.Time
+	MaxQuoteAge time.Duration // zero preserves the default market quote behavior
+	BeforeWrite func(context.Context) (release func(), err error)
+}
+
+type tradeSendPolicyKey struct{}
+
+// WithTradeSendPolicy restricts each trade attempt using the supplied policy.
+// The caller context still controls the wait for a broker response.
+func WithTradeSendPolicy(ctx context.Context, policy TradeSendPolicy) context.Context {
+	return context.WithValue(ctx, tradeSendPolicyKey{}, policy)
+}
+
+type receivedTradeEvent struct {
+	event    TradeEvent
+	session  *session
+	actionID uint32
+}
+
+func (c *Client) writeTrade(ctx context.Context, sess *session, op []byte, quote *Quote, policy TradeSendPolicy) error {
+	deadline := time.Now().Add(c.cfg.Timeout)
+	if !policy.Deadline.IsZero() && policy.Deadline.Before(deadline) {
+		deadline = policy.Deadline
+	}
+	writeCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	frame, err := encodeCommand(sess, wire.CmdTrade, op)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrTradeNotSent, err)
+	}
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	select {
+	case <-sess.dead:
+		return fmt.Errorf("%w: %w", ErrTradeNotSent, ErrConnection)
+	default:
+	}
+	attempted, err := sess.conn.SendBefore(writeCtx, frame, func(ctx context.Context) (func(), error) {
+		if quote != nil && policy.MaxQuoteAge > 0 && !quote.usable(sess, policy.MaxQuoteAge) {
+			return nil, ErrNoQuote
+		}
+		var release func()
+		if policy.BeforeWrite != nil {
+			var gateErr error
+			release, gateErr = policy.BeforeWrite(ctx)
+			if gateErr != nil {
+				return nil, gateErr
+			}
+		}
+		if quote != nil && policy.MaxQuoteAge > 0 && !quote.usable(sess, policy.MaxQuoteAge) {
+			if release != nil {
+				release()
+			}
+			return nil, ErrNoQuote
+		}
+		return release, nil
+	})
+	if err == nil {
+		return nil
+	}
+	if attempted {
+		return fmt.Errorf("%w: %w", ErrTradeOutcomeUnknown, connError(err))
+	}
+	return fmt.Errorf("%w: %w", ErrTradeNotSent, err)
+}
+
+// sendTrade waits for the detailed trade event (command 19). The bare
 // command-12 response (retcode only) is used as a fallback once
 // tradeFallbackDelay has passed without an event. Intermediate
 // events with retcode 10002 are not final results and are skipped.
-func (c *Client) sendTrade(ctx context.Context, op []byte) (TradeResult, error) {
+func (c *Client) sendTrade(ctx context.Context, op []byte, quote *Quote) (TradeResult, error) {
+	policy, strict := ctx.Value(tradeSendPolicyKey{}).(TradeSendPolicy)
 	c.tradeMu.Lock()
 	defer c.tradeMu.Unlock()
 
 	release, err := c.acquireSlot(ctx, wire.CmdTrade)
 	if err != nil {
-		return TradeResult{}, err
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrTradeNotSent, err)
 	}
 	defer release()
 
@@ -628,9 +744,9 @@ drain:
 	// mid-flight the outcome is unknown and reported as such.
 	sess, err := c.waitSession(ctx)
 	if err != nil {
-		return TradeResult{}, err
+		return TradeResult{}, fmt.Errorf("%w: %w", ErrTradeNotSent, err)
 	}
-	if err := c.sendEncryptedOn(sess, wire.CmdTrade, op); err != nil {
+	if err := c.writeTrade(ctx, sess, op, quote, policy); err != nil {
 		return TradeResult{}, err
 	}
 
@@ -640,19 +756,31 @@ drain:
 	fallback := time.NewTimer(tradeFallbackDelay)
 	defer fallback.Stop()
 	var cmd12Resp *wire.Response
+	actionID := binary.LittleEndian.Uint32(op[0:4])
 
 	for {
 		select {
-		case ev := <-c.tradeEvents:
+		case received := <-c.tradeEvents:
+			if received.session != sess || received.actionID != actionID {
+				continue
+			}
+			ev := received.event
 			if ev.Retcode != 10002 {
+				position := ev.Position
+				if strict {
+					position = int64(binary.LittleEndian.Uint64(op[228:236]))
+				}
 				return TradeResult{
 					Retcode: ev.Retcode, Deal: ev.Deal, Order: ev.Order,
-					Position: ev.Position, Volume: ev.Volume,
+					Position: position, Volume: ev.Volume,
 					RawVolume: ev.RawVolume, Price: ev.Price,
 					Comment: ev.Comment,
 				}, nil
 			}
 		case resp := <-ch:
+			if strict {
+				continue
+			}
 			cmd12Resp = resp
 			if time.Since(start) > tradeFallbackDelay {
 				return tradeResultFromCmd12(resp), nil
@@ -662,13 +790,13 @@ drain:
 				return tradeResultFromCmd12(cmd12Resp), nil
 			}
 		case <-deadline.C:
-			return TradeResult{}, fmt.Errorf("%w: no trade response", ErrTimeout)
+			return TradeResult{}, fmt.Errorf("%w: %w", ErrTradeOutcomeUnknown, ErrTimeout)
 		case <-sess.dead:
-			return TradeResult{}, connError(errors.New("connection dropped during trade; outcome unknown, reconcile via Positions/Deals"))
+			return TradeResult{}, fmt.Errorf("%w: %w", ErrTradeOutcomeUnknown, ErrConnection)
 		case <-c.done:
-			return TradeResult{}, ErrClosed
+			return TradeResult{}, fmt.Errorf("%w: %w", ErrTradeOutcomeUnknown, ErrClosed)
 		case <-ctx.Done():
-			return TradeResult{}, ctx.Err()
+			return TradeResult{}, fmt.Errorf("%w: %w", ErrTradeOutcomeUnknown, ctx.Err())
 		}
 	}
 }
@@ -687,7 +815,7 @@ func tradeResultFromCmd12(resp *wire.Response) TradeResult {
 // handleTradeEvent processes a command-19 push: a 380-byte record of
 // [4-byte header][Op: 248][result block], with the result fields at
 // fixed offsets in the trailing block.
-func (c *Client) handleTradeEvent(body []byte) {
+func (c *Client) handleTradeEvent(sess *session, body []byte) {
 	apOff := 4 + wire.OpSize
 	if len(body) < apOff+36 {
 		return
@@ -711,7 +839,9 @@ func (c *Client) handleTradeEvent(body []byte) {
 	}
 
 	select {
-	case c.tradeEvents <- ev:
+	case c.tradeEvents <- receivedTradeEvent{
+		event: ev, session: sess, actionID: binary.LittleEndian.Uint32(body[4:8]),
+	}:
 	default:
 		// Buffer full: the event is still delivered to the callback;
 		// a waiting sendTrade will fall back to the command-12 path.

@@ -203,6 +203,25 @@ func (c *Client) Quote(symbol string) (Quote, bool) {
 	return q, ok
 }
 
+// LiveQuote returns a recent executable quote from the current connection.
+func (c *Client) LiveQuote(symbol string, maxAge time.Duration) (Quote, bool) {
+	sess := c.currentSession()
+	q, ok := c.Quote(symbol)
+	return q, ok && sess != nil && c.currentSession() == sess && q.usable(sess, maxAge)
+}
+
+func (q Quote) usable(sess *session, maxAge time.Duration) bool {
+	if q.connectionID != sess.id || q.Time.IsZero() || time.Since(q.Time) >= maxAge {
+		return false
+	}
+	select {
+	case <-sess.dead:
+		return false
+	default:
+		return q.Bid > 0 && q.Ask >= q.Bid && !math.IsInf(q.Ask, 0)
+	}
+}
+
 // waitQuote polls the quote cache until a quote for symbol arrives.
 func (c *Client) waitQuote(ctx context.Context, symbol string) (Quote, error) {
 	deadline, cancel := c.quoteWaitContext(ctx)
@@ -236,7 +255,7 @@ func (c *Client) quoteWaitContext(ctx context.Context) (context.Context, context
 // handleQuote processes a command-8 push: a stream of 50-byte quote
 // records. Prices on the wire are integer-valued floats scaled by
 // 10^digits.
-func (c *Client) handleQuote(body []byte) {
+func (c *Client) handleQuote(sess *session, body []byte) {
 	size := wire.QuoteSchema.Size()
 	for off := 0; off+size <= len(body); off += size {
 		vals, _ := wire.ParseSeries(body, wire.QuoteSchema, off)
@@ -256,13 +275,14 @@ func (c *Client) handleQuote(body []byte) {
 		sym := c.symbols[name]
 		scale := math.Pow10(sym.Digits)
 		q := Quote{
-			Symbol:   name,
-			SymbolID: symID,
-			Bid:      float64(rawBid) / scale,
-			Ask:      float64(rawAsk) / scale,
-			RawBid:   rawBid,
-			RawAsk:   rawAsk,
-			Time:     time.Now().UTC(),
+			connectionID: sess.id,
+			Symbol:       name,
+			SymbolID:     symID,
+			Bid:          float64(rawBid) / scale,
+			Ask:          float64(rawAsk) / scale,
+			RawBid:       rawBid,
+			RawAsk:       rawAsk,
+			Time:         time.Now().UTC(),
 		}
 		c.quotes[name] = q
 		cb := c.onQuote

@@ -83,13 +83,14 @@ type Symbol struct {
 // integer prices on the wire; Bid and Ask are RawBid / 10^Digits.
 // Time is the local arrival time, as in the reference implementation.
 type Quote struct {
-	Symbol   string
-	SymbolID int64
-	Bid      float64
-	Ask      float64
-	RawBid   int64
-	RawAsk   int64
-	Time     time.Time
+	connectionID uint64
+	Symbol       string
+	SymbolID     int64
+	Bid          float64
+	Ask          float64
+	RawBid       int64
+	RawAsk       int64
+	Time         time.Time
 }
 
 // Position is one open position. Ticket is the ORDER ticket that
